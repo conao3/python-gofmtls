@@ -1,4 +1,8 @@
-# gofmtls
+<p align="center"><img src="docs/assets/banner.png" alt="gofmtls: A simple language server that formats Go code with go fmt" width="880"></p>
+<p align="center"><strong>A simple language server that formats Go code with go fmt</strong></p>
+<p align="center"><a href="https://github.com/conao3/python-gofmtls/stargazers"><img src="https://img.shields.io/github/stars/conao3/python-gofmtls?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#installation">Install</a> | <a href="#usage">Usage</a> | <a href="#license">License</a></p>
+<h1>gofmtls</h1>
 
 A lightweight Language Server that provides Go formatting via `go fmt`.
 
