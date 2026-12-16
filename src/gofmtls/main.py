@@ -1,143 +1,310 @@
 import argparse
 import json
+import logging
 import socket
 import subprocess
-from typing import Any, Optional, Self, TypeAlias
-import pydantic
+import sys
+from collections.abc import Callable
+from typing import Any, BinaryIO
+
+from .protocol import Data, FramingError, read_packet
+
+Request = dict[str, Any]
+Response = dict[str, Any] | None
+
+LOGGER = logging.getLogger(__name__)
+FORMAT_TIMEOUT = 15
 
 
-class Data(pydantic.BaseModel):
-    header: dict[bytes, bytes]
-    body: bytes
-
-    @classmethod
-    def from_body_bytes_with_parse(cls, body: bytes) -> Self:
-        header, body = body.split(b"\r\n\r\n", 1)
-        header = dict(line.split(b": ", 1) for line in header.split(b"\n"))
-        return cls(header=header, body=body)
-
-    @classmethod
-    def from_body_dict(cls, d: dict[str, Any]) -> Self:
-        body = json.dumps(d).encode()
-        return cls(header={}, body=body)
-
-    def encode(self) -> bytes:
-        header = {
-            b"Content-Length": str(len(self.body)).encode(),
-            **self.header,
-        }
-        header_bytes = b"\r\n".join(b"%b: %b" % (k, v) for k, v in header.items())
-        return header_bytes + b"\r\n\r\n" + self.body
+class RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
-Request: TypeAlias = dict[str, Any]
-Response: TypeAlias = Optional[dict[str, Any]]
-
-
-def get_tcp_data(s: socket.socket) -> Optional[bytes]:
-    buffer_size = 1024
-    data = b""
-    while True:
-        buf = s.recv(buffer_size)
-        if not buf:
-            return None
-        data += buf
-        if len(buf) < buffer_size:
-            break
-    return data
+def get_tcp_data(s: socket.socket) -> bytes | None:
+    # Do not buffer across calls: this compatibility helper returns one frame.
+    with s.makefile("rb", buffering=0) as stream:
+        packet = read_packet(stream)
+    if packet is None:
+        return None
+    headers, data = packet
+    return headers + data.body
 
 
 def json_rpc_dict(d: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "jsonrpc": "2.0",
-        **d,
-    }
+    return {"jsonrpc": "2.0", **d}
+
+
+def _params(req: Request) -> dict[str, Any]:
+    params = req.get("params", {})
+    if not isinstance(params, dict):
+        raise RpcError(-32602, "Expected named parameters")
+    return params
+
+
+def _uri(document: Any) -> str:
+    uri = document.get("uri") if isinstance(document, dict) else None
+    if not isinstance(uri, str) or not uri:
+        raise RpcError(-32602, "Expected a text document URI")
+    return uri
+
+
+def _source(document: dict[str, Any]) -> str:
+    text = document.get("text")
+    if not isinstance(text, str):
+        raise RpcError(-32602, "Expected document text")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RpcError(-32602, "Document text must be valid Unicode") from exc
+    return text
+
+
+def _run_formatter(command: list[str], source: bytes | None = None) -> str:
+    try:
+        result = subprocess.run(
+            command,
+            input=source,
+            stdin=subprocess.DEVNULL if source is None else None,
+            capture_output=True,
+            timeout=FORMAT_TIMEOUT,
+            check=True,
+        )
+    except FileNotFoundError as exc:
+        raise RpcError(-32603, f"{command[0]} was not found on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RpcError(-32603, f"{command[0]} timed out") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise RpcError(
+            -32603, detail or f"{command[0]} exited with status {exc.returncode}"
+        ) from exc
+    except OSError as exc:
+        raise RpcError(-32603, f"Could not run {command[0]}: {exc.strerror}") from exc
+
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RpcError(-32603, f"{command[0]} produced invalid UTF-8") from exc
 
 
 def handler_initialize(req: Request) -> Response:
     return {
         "result": {
             "capabilities": {
-                "executeCommandProvider": {
-                    "commands": ["format"],
-                },
+                "textDocumentSync": {"openClose": True, "change": 1},
+                "documentFormattingProvider": True,
+                "executeCommandProvider": {"commands": ["format"]},
             }
         }
     }
 
 
 def handler_workspace_executeCommand(req: Request) -> Response:
-    params = req.get("params", {})
+    params = _params(req)
     command = params.get("command")
-    arguments = params.get("arguments", [])
-    if command == "format":
-        filepath = arguments[0]
-        print(f"Formatting {filepath}")
-        subprocess.run(["go", "fmt", filepath])
-        return {
-            "result": None,
-        }
+    if not isinstance(command, str):
+        raise RpcError(-32602, "Expected a command name")
+    if command != "format":
+        raise RpcError(-32602, f"Unknown command: {command}")
+    arguments = params.get("arguments")
+    if (
+        not isinstance(arguments, list)
+        or not arguments
+        or not isinstance(arguments[0], str)
+    ):
+        raise RpcError(-32602, "format expects a Go file path")
+    filepath = arguments[0]
+    if not filepath or "\x00" in filepath:
+        raise RpcError(-32602, "format expects a Go file path")
 
-    print(f"Unknown command: {command}")
+    try:
+        filepath.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RpcError(-32602, "Go file path must be valid Unicode") from exc
+
+    _run_formatter(["go", "fmt", "--", filepath])
+    return {"result": None}
 
 
-handlers = {
+handlers: dict[str, Callable[[Request], Response]] = {
     "initialize": handler_initialize,
     "workspace/executeCommand": handler_workspace_executeCommand,
 }
 
 
 def handler(req: Request) -> Response:
-    fn = handlers.get(req.get("method"))  # type: ignore
-    if fn is None:
-        print(f"Unknown method: {req}")
-        return None
-    return fn(req)
+    method = req.get("method")
+    fn = handlers.get(method) if isinstance(method, str) else None
+    return None if fn is None else fn(req)
 
 
-def main_tcp_server(port: int) -> None:
-    print(f"Listening on localhost:{port}")
+class Session:
+    def __init__(self) -> None:
+        self.documents: dict[str, str] = {}
+        self.shutdown = False
 
-    s = socket.create_server(("localhost", port))
-    s.listen()
-    conn, addr = s.accept()
+    def _notification(self, method: str, req: Request) -> None:
+        if method not in {
+            "textDocument/didOpen",
+            "textDocument/didChange",
+            "textDocument/didClose",
+        }:
+            return
+        params = _params(req)
+        document = params.get("textDocument")
+        uri = _uri(document)
+        if method == "textDocument/didOpen":
+            self.documents[uri] = _source(document)
+        elif method == "textDocument/didClose":
+            self.documents.pop(uri, None)
+        elif uri in self.documents:
+            changes = params.get("contentChanges")
+            if not isinstance(changes, list) or any(
+                not isinstance(change, dict)
+                or "range" in change
+                or "rangeLength" in change
+                for change in changes
+            ):
+                raise RpcError(-32602, "Expected full document changes")
+            # Validate the whole notification before replacing the prior text.
+            texts = [_source(change) for change in changes]
+            if texts:
+                self.documents[uri] = texts[-1]
 
-    with conn:
-        print(f"Connected by {addr}")
-        while (raw_data := get_tcp_data(conn)) is not None:
-            print(f"Received: {raw_data}")
-            data = Data.from_body_bytes_with_parse(raw_data)
-            req: dict[str, Any] = json.loads(data.body.decode())
-            print(f"Parsed: {req}")
-            id_str = req.get("id")
-            if id_str is not None:
-                res = handler(req)
-                print(f"Response: {res}")
-                if res:
-                    res_data = Data.from_body_dict(json_rpc_dict(dict(res, id=id_str)))
-                    conn.sendall(res_data.encode())
+    def _format_document(self, req: Request) -> Response:
+        uri = _uri(_params(req).get("textDocument"))
+        if uri not in self.documents:
+            raise RpcError(-32602, "Document is not open")
+        source = self.documents[uri]
+        formatted = _run_formatter(["gofmt"], source.encode("utf-8"))
+        if formatted == source:
+            return {"result": []}
+        # LSP defaults to UTF-16 code units and accepts LF, CRLF and CR line endings.
+        normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+        last_line = normalized[normalized.rfind("\n") + 1 :]
+        end = {
+            "line": normalized.count("\n"),
+            "character": len(last_line.encode("utf-16-le")) // 2,
+        }
+        return {
+            "result": [
+                {
+                    "range": {"start": {"line": 0, "character": 0}, "end": end},
+                    "newText": formatted,
+                }
+            ]
+        }
 
-    print("Connection closed")
+    def handle(self, req: Any) -> Response:
+        if (
+            not isinstance(req, dict)
+            or req.get("jsonrpc") != "2.0"
+            or not isinstance(method := req.get("method"), str)
+        ):
+            return _rpc_error(None, -32600, "Invalid request")
+
+        if "id" not in req:
+            if not self.shutdown:
+                try:
+                    self._notification(method, req)
+                except RpcError as exc:
+                    LOGGER.warning("Ignoring invalid %s notification: %s", method, exc)
+            return None
+
+        request_id = req["id"]
+        if type(request_id) not in (int, str, type(None)):
+            return _rpc_error(None, -32600, "Invalid request ID")
+
+        try:
+            if self.shutdown:
+                raise RpcError(-32600, "Server has shut down")
+            if method == "shutdown":
+                self.shutdown = True
+                response = {"result": None}
+            elif method == "textDocument/formatting":
+                response = self._format_document(req)
+            else:
+                response = handler(req)
+                if response is None:
+                    raise RpcError(-32601, "Method not found")
+        except RpcError as exc:
+            return _rpc_error(request_id, exc.code, str(exc))
+        return json_rpc_dict(dict(response, id=request_id))
 
 
-def main_stdio_server() -> None:
-    raise NotImplementedError("Not implemented yet")
+def _rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
+    return json_rpc_dict(
+        {"id": request_id, "error": {"code": code, "message": message}}
+    )
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON value")
+
+
+def serve(reader: BinaryIO, writer: BinaryIO) -> int:
+    session = Session()
+    try:
+        while (packet := read_packet(reader)) is not None:
+            _, frame = packet
+            try:
+                req = json.loads(
+                    frame.body.decode("utf-8"), parse_constant=_invalid_constant
+                )
+            except (ValueError, RecursionError):
+                response = _rpc_error(None, -32700, "Parse error")
+            else:
+                if (
+                    isinstance(req, dict)
+                    and req.get("jsonrpc") == "2.0"
+                    and req.get("method") == "exit"
+                    and "id" not in req
+                ):
+                    return 0 if session.shutdown else 1
+                response = session.handle(req)
+            if response is not None:
+                writer.write(Data.from_body_dict(response).encode())
+                writer.flush()
+    except (FramingError, OSError) as exc:
+        LOGGER.warning("Connection closed: %s", exc)
+        return 1
+    return 0
+
+
+def main_tcp_server(port: int) -> int:
+    with socket.create_server(("localhost", port)) as server:
+        LOGGER.info("Listening on localhost:%s", server.getsockname()[1])
+        conn, _ = server.accept()
+        with conn, conn.makefile("rb") as reader, conn.makefile("wb") as writer:
+            return serve(reader, writer)
+
+
+def main_stdio_server() -> int:
+    return serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
+def _port(value: str) -> int:
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 0 and 65535")
+    return port
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="gofmtls")
-    parser.add_argument("-p", "--port", type=int, help="Port to listen on")
+    parser = argparse.ArgumentParser(description="Go formatting language server")
+    parser.add_argument(
+        "-p", "--port", type=_port, help="listen on localhost instead of stdio"
+    )
     return parser.parse_args()
 
 
-def main() -> None:
-    print("Hello, world!")
+def main() -> int:
     args = parse_args()
-    if args.port:
-        main_tcp_server(args.port)
-    else:
-        main_stdio_server()
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+    return main_stdio_server() if args.port is None else main_tcp_server(args.port)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
