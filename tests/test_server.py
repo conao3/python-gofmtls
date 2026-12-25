@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -177,6 +178,19 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(main_tcp_server(15329), 0)
         create_server.assert_called_once_with(("localhost", 15329))
         self.assertEqual(responses(writer.getvalue())[0]["id"], 1)
+
+    @patch("gofmtls.main.socket.create_server")
+    def test_tcp_client_disconnect_before_response_returns_unsuccessful_status(
+        self, create_server
+    ):
+        connection, client = socket.socketpair()
+        listener = create_server.return_value.__enter__.return_value
+        listener.accept.return_value = (connection, ("localhost", 0))
+        with client:
+            client.sendall(frame(message("initialize", id=1)))
+        with self.assertLogs("gofmtls.main", "WARNING"):
+            self.assertEqual(main_tcp_server(15329), 1)
+        self.assertEqual(connection.fileno(), -1)
 
     @patch("gofmtls.main.subprocess.run")
     def test_legacy_command_reports_bad_arguments_and_runs_go_fmt_for_a_path(self, run):

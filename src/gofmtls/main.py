@@ -277,8 +277,12 @@ def main_tcp_server(port: int) -> int:
     with socket.create_server(("localhost", port)) as server:
         LOGGER.info("Listening on localhost:%s", server.getsockname()[1])
         conn, _ = server.accept()
-        with conn, conn.makefile("rb") as reader, conn.makefile("wb") as writer:
-            return serve(reader, writer)
+        try:
+            with conn, conn.makefile("rb") as reader, conn.makefile("wb") as writer:
+                return serve(reader, writer)
+        except OSError:
+            # Closing the writer retries a flush that serve already reported.
+            return 1
 
 
 def main_stdio_server() -> int:
