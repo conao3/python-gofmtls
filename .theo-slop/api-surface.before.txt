@@ -1,0 +1,48 @@
+gofmtls 0.1.0 (Python >=3.13)
+CLI gofmtls = gofmtls.main:main | python -m gofmtls.main
+-h/--help, -p/--port 0..65535 (localhost TCP), default stdio
+LSP requests: initialize, shutdown, textDocument/formatting, workspace/executeCommand (format)
+Notifications: initialized (ignored), textDocument/didOpen, textDocument/didChange (full), textDocument/didClose, exit
+Positions: UTF-16. Framing: Content-Length in bytes, UTF-8 JSON.
+Python declarations (own public names plus protocol re-exports)
+
+src/gofmtls/__init__.py
+(empty)
+
+src/gofmtls/main.py
+from .protocol import Data, FramingError, read_packet
+Request = dict[str, Any]
+Response = dict[str, Any] | None
+LOGGER = logging.getLogger(__name__)
+FORMAT_TIMEOUT = 15
+class RpcError(Exception)
+    __init__(self, code: int, message: str) -> None
+get_tcp_data(s: socket.socket) -> bytes | None
+json_rpc_dict(d: dict[str, Any]) -> dict[str, Any]
+handler_initialize(req: Request) -> Response
+handler_workspace_executeCommand(req: Request) -> Response
+handlers: dict[str, Callable[[Request], Response]] = {'initialize': handler_initialize, 'workspace/executeCommand': handler_workspace_executeCommand}
+handler(req: Request) -> Response
+class Session()
+    __init__(self) -> None
+    handle(self, req: Any) -> Response
+serve(reader: BinaryIO, writer: BinaryIO) -> int
+main_tcp_server(port: int) -> int
+main_stdio_server() -> int
+parse_args() -> argparse.Namespace
+main() -> int
+Instance attributes: RpcError.code: int, Session.documents: dict[str, str], Session.shutdown: bool
+
+src/gofmtls/protocol.py
+MAX_HEADER_BYTES = 8 * 1024
+MAX_BODY_BYTES = 16 * 1024 * 1024
+class FramingError(ValueError)
+class Data(pydantic.BaseModel)
+    header: dict[bytes, bytes]
+    body: bytes
+    @classmethod
+    from_body_bytes_with_parse(cls, body: bytes) -> Self
+    @classmethod
+    from_body_dict(cls, d: dict[str, Any]) -> Self
+    encode(self) -> bytes
+read_packet(stream: BinaryIO) -> tuple[bytes, Data] | None

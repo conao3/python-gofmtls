@@ -1,0 +1,36 @@
+{
+  "base": "75f8f78c5f400dcfab7668d59a632f83811a56de",
+  "environment": "Codex Cloud linux/amd64, Python 3.14.10, Pydantic 2.14.4, Go 1.27.5, PYTHONPATH=src",
+  "command": "python -m unittest discover -v",
+  "tests_per_run": 14,
+  "skips": 0,
+  "failures": 0,
+  "errors": 0,
+  "observed_flakes": 0,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "wall_seconds": [
+    1.536951247,
+    0.669164868,
+    0.693843014,
+    0.994939575,
+    0.693514468,
+    0.796922339,
+    0.733338649,
+    0.603823396,
+    0.675760157,
+    0.642577809
+  ],
+  "median_seconds": 0.693678741,
+  "timing": "perf_counter_ns around each fresh process including startup and output capture"
+}

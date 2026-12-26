@@ -1,0 +1,52 @@
+{
+  "stage": 1,
+  "scope": [
+    "src/gofmtls/__init__.py",
+    "src/gofmtls/main.py",
+    "src/gofmtls/protocol.py",
+    "tests/__init__.py",
+    "tests/test_server.py",
+    "sample/main.go"
+  ],
+  "findings": [
+    {
+      "id": 1,
+      "title": "LSP initialization",
+      "location": "src/gofmtls/main.py:143-235",
+      "category": "bug",
+      "evidence": "Session tracks shutdown only. A fresh session returns -32602 for formatting an unopened URI before initialize, where LSP requires -32002. Two successive initialize requests both return capabilities. Pre-initialize didOpen also stores text.",
+      "review": "Check request order and ignored notifications before initialization. Several tests intentionally start directly with document messages, so review their setup together."
+    },
+    {
+      "id": 2,
+      "title": "Header line endings",
+      "location": "src/gofmtls/protocol.py:14-26,43-50,68-84",
+      "category": "bug",
+      "evidence": "For b\"X: a\\nb\\r\\nContent-Length: 2\\r\\n\\r\\n{}\", Data.from_body_bytes_with_parse accepts a bare LF inside X. read_packet raises FramingError on the same bytes.",
+      "review": "Check both public parsers against a shared set of valid and malformed headers."
+    },
+    {
+      "id": 3,
+      "title": "Go sample output",
+      "location": "sample/main.go:15",
+      "category": "bug",
+      "evidence": "The %d directive receives a string. go vet sample/main.go exits 1 and the program prints a formatting diagnostic.",
+      "review": "Confirm whether the formatting fixture intentionally contains a type error before considering %s."
+    },
+    {
+      "id": 4,
+      "title": "Repeated length conversion",
+      "location": "src/gofmtls/protocol.py:32-35",
+      "category": "duplicated logic",
+      "evidence": "Every valid Content-Length passes through int(digits) twice, once for the limit and once for the return value.",
+      "review": "Keep the digit count guard before conversion. Check leading zeros and both sides of the body limit if reusing the parsed value."
+    }
+  ],
+  "negative_checks": {
+    "unfailable_tests": 0,
+    "redundant_wrappers": 0,
+    "repetitive_comments": 0,
+    "dead_legacy_paths": 0,
+    "fixed_sleeps": 0
+  }
+}
