@@ -43,6 +43,11 @@ def exchange(*messages):
     return code, responses(writer.getvalue())
 
 
+def exchange_initialized(*messages):
+    code, [_, *replies] = exchange(message("initialize", id="init"), *messages)
+    return code, replies
+
+
 def opened(uri, text):
     return message(
         "textDocument/didOpen", params={"textDocument": {"uri": uri, "text": text}}
@@ -73,6 +78,11 @@ def execute(arguments, request_id=1):
 class ShortReads(io.BytesIO):
     def read(self, size=-1):
         return super().read(min(size, 133))
+
+
+class NoData(io.BytesIO):
+    def read(self, size=-1):
+        return None
 
 
 class FramingTests(unittest.TestCase):
@@ -115,6 +125,33 @@ class FramingTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(FramingError):
                 read_packet(io.BytesIO(raw))
 
+    def test_both_parsers_require_crlf_header_lines(self):
+        for field in (b"X: a\nb", b"X: a\rb", b"X: a\r", b"X\r: a", b"\nX: a"):
+            raw = field + b"\r\nContent-Length: 2\r\n\r\n{}"
+            with self.subTest(field=field):
+                with self.assertRaises(FramingError):
+                    read_packet(io.BytesIO(raw))
+                with self.assertRaises(FramingError):
+                    Data.from_body_bytes_with_parse(raw)
+
+    def test_line_endings_in_body_are_preserved(self):
+        raw = raw_frame(b"\r\n\r\n\n\r")
+        self.assertEqual(read_packet(io.BytesIO(raw))[1].body, b"\r\n\r\n\n\r")
+        self.assertEqual(Data.from_body_bytes_with_parse(raw).body, b"\r\n\r\n\n\r")
+
+    def test_body_reads_handle_empty_missing_and_unavailable_data(self):
+        self.assertEqual(read_packet(NoData(raw_frame(b"")))[1].body, b"")
+        for stream in (
+            NoData(raw_frame(b"{}")),
+            io.BytesIO(b"Content-Length: 2\r\n\r\n"),
+            ShortReads(raw_frame(b"x" * 200)[:-1]),
+        ):
+            with (
+                self.subTest(stream=stream),
+                self.assertRaisesRegex(FramingError, "EOF within LSP body"),
+            ):
+                read_packet(stream)
+
     def test_compatibility_helper_leaves_next_frame_for_next_call(self):
         # A fake socket exposes the same unbuffered stream to each call without a
         # real listening socket or TCP connection.
@@ -137,19 +174,18 @@ class ServerTests(unittest.TestCase):
         code, replies = exchange(
             raw_frame(b"not JSON"),
             raw_frame(b"null"),
+            message("initialize", id=0),
             message("unavailable", id=1),
             message("unavailable"),
-            message("initialize", id=0),
             message("shutdown", id="done"),
             message("initialize", id=2),
             message("exit"),
         )
         self.assertEqual(code, 0)
-        self.assertEqual([r["id"] for r in replies], [None, None, 1, 0, "done", 2])
-        self.assertEqual(
-            [r["error"]["code"] for r in replies[:3]], [-32700, -32600, -32601]
-        )
-        capabilities = replies[3]["result"]["capabilities"]
+        self.assertEqual([r["id"] for r in replies], [None, None, 0, 1, "done", 2])
+        self.assertEqual([r["error"]["code"] for r in replies[:2]], [-32700, -32600])
+        self.assertEqual(replies[3]["error"]["code"], -32601)
+        capabilities = replies[2]["result"]["capabilities"]
         self.assertEqual(
             capabilities["textDocumentSync"], {"openClose": True, "change": 1}
         )
@@ -159,6 +195,36 @@ class ServerTests(unittest.TestCase):
         )
         self.assertIsNone(replies[4]["result"])
         self.assertEqual(replies[5]["error"]["code"], -32600)
+
+    @patch("gofmtls.main.subprocess.run")
+    def test_messages_before_initialize_are_rejected_or_dropped(self, run):
+        uri = "untitled:example.go"
+        code, replies = exchange(
+            opened(uri, "package main\n"),
+            formatting(uri, 1),
+            execute(["example.go"], 2),
+            message("unavailable", id=3),
+            message("shutdown", id=4),
+            message("initialize", id=5),
+            formatting(uri, 6),
+            message("shutdown", id=7),
+            message("exit"),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([r["error"]["code"] for r in replies[:4]], [-32002] * 4)
+        self.assertIn("capabilities", replies[4]["result"])
+        # The early didOpen was dropped, so the document is still unknown.
+        self.assertEqual(replies[5]["error"]["code"], -32602)
+        self.assertIsNone(replies[6]["result"])
+        run.assert_not_called()
+
+    def test_repeated_initialize_is_rejected_without_ending_session(self):
+        _, replies = exchange_initialized(
+            message("initialize", id=1), message("shutdown", id=2)
+        )
+        self.assertEqual(replies[0]["error"]["code"], -32600)
+        self.assertIsNone(replies[1]["result"])
 
     def test_exit_without_shutdown_returns_unsuccessful_status(self):
         self.assertEqual(exchange(message("exit")), (1, []))
@@ -195,7 +261,7 @@ class ServerTests(unittest.TestCase):
     @patch("gofmtls.main.subprocess.run")
     def test_legacy_command_reports_bad_arguments_and_runs_go_fmt_for_a_path(self, run):
         run.return_value.stdout = b"example.go\n"
-        _, replies = exchange(
+        _, replies = exchange_initialized(
             execute([], 1), execute(["path with spaces/example.go"], 2)
         )
         self.assertEqual(replies[0]["error"]["code"], -32602)
@@ -212,7 +278,7 @@ class ServerTests(unittest.TestCase):
             subprocess.TimeoutExpired("go", 15),
             subprocess.CalledProcessError(2, "go", stderr=b"example.go: invalid Go"),
         ]
-        _, replies = exchange(
+        _, replies = exchange_initialized(
             execute(["example.go"], 1),
             execute(["example.go"], 2),
             execute(["example.go"], 3),
@@ -231,7 +297,7 @@ class ServerTests(unittest.TestCase):
         run.return_value.stdout = b"package main\n\n// formatted\n"
         uri = "untitled:example.go"
         source = "package main\r\n// 🐈"
-        _, replies = exchange(
+        _, replies = exchange_initialized(
             opened(uri, "package other"),
             changed(uri, {"text": "package temp"}, {"text": source}),
             formatting(uri, 1),
@@ -250,7 +316,7 @@ class ServerTests(unittest.TestCase):
         run.return_value.stdout = b"package main\n"
         uri = "untitled:example.go"
         with self.assertLogs("gofmtls.main", "WARNING"):
-            _, replies = exchange(
+            _, replies = exchange_initialized(
                 opened(uri, "package main\n"),
                 changed(
                     uri, {"text": "package other\n"}, {"range": {}, "text": "broken"}

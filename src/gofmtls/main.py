@@ -144,6 +144,7 @@ class Session:
     def __init__(self) -> None:
         self.documents: dict[str, str] = {}
         self.shutdown = False
+        self._initialized = False
 
     def _notification(self, method: str, req: Request) -> None:
         if method not in {
@@ -206,7 +207,7 @@ class Session:
             return _rpc_error(None, -32600, "Invalid request")
 
         if "id" not in req:
-            if not self.shutdown:
+            if self._initialized and not self.shutdown:
                 try:
                     self._notification(method, req)
                 except RpcError as exc:
@@ -220,6 +221,11 @@ class Session:
         try:
             if self.shutdown:
                 raise RpcError(-32600, "Server has shut down")
+            if method == "initialize":
+                if self._initialized:
+                    raise RpcError(-32600, "Server is already initialized")
+            elif not self._initialized:
+                raise RpcError(-32002, "Server is not initialized")
             if method == "shutdown":
                 self.shutdown = True
                 response = {"result": None}
@@ -229,6 +235,8 @@ class Session:
                 response = handler(req)
                 if response is None:
                     raise RpcError(-32601, "Method not found")
+                if method == "initialize":
+                    self._initialized = True
         except RpcError as exc:
             return _rpc_error(request_id, exc.code, str(exc))
         return json_rpc_dict(dict(response, id=request_id))

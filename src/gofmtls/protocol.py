@@ -19,7 +19,7 @@ def _parse_headers(raw: bytes) -> tuple[dict[bytes, bytes], int]:
     lengths = []
     for line in raw.split(b"\r\n"):
         key, separator, value = line.partition(b":")
-        if not key or not separator:
+        if not key or not separator or b"\r" in line or b"\n" in line:
             raise FramingError("Invalid LSP header")
         value = value.strip()
         headers[key] = value
@@ -82,7 +82,14 @@ def read_packet(stream: BinaryIO) -> tuple[bytes, Data] | None:
             raise FramingError("Invalid LSP header line ending")
 
     headers, length = _parse_headers(bytes(raw[:-4]))
-    body = bytearray()
+    # A complete first read avoids copying large bodies through a bytearray.
+    first = stream.read(length) if length else b""
+    if length and not first:
+        raise FramingError("EOF within LSP body")
+    if len(first) == length:
+        return bytes(raw), Data(header=headers, body=first)
+
+    body = bytearray(first)
     while len(body) < length:
         chunk = stream.read(length - len(body))
         if not chunk:

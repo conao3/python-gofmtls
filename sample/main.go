@@ -12,7 +12,7 @@ sum := 0
 for i:=1;i<=10;i++{
 if (i > 5) {
 s := "iが6以上です"
-fmt.Printf("%d\n", s)
+fmt.Printf("%s\n", s)
 fmt.Printf("%v\n", strings.Fields(s))
 }
 sum += i
