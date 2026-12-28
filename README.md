@@ -1,84 +1,63 @@
 <p align="center"><img src="docs/assets/banner.png" alt="gofmtls: A simple language server for Go formatting" width="880"></p>
 <p align="center"><strong>A simple language server for Go formatting</strong></p>
-<p align="center"><a href="https://github.com/conao3/python-gofmtls/stargazers"><img src="https://img.shields.io/github/stars/conao3/python-gofmtls?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/python-gofmtls" alt="License"></a> <a href="https://github.com/conao3/python-gofmtls/stargazers"><img src="https://img.shields.io/github/stars/conao3/python-gofmtls?style=flat" alt="GitHub stars"></a></p>
 <p align="center"><a href="#installation">Install</a> | <a href="#usage">Usage</a> | <a href="#license">License</a></p>
-<h1>gofmtls</h1>
 
-gofmtls is a lightweight Language Server Protocol (LSP) server for formatting
-Go code without a full Go language server.
-
-- Standard document formatting runs `gofmt` against the open editor buffer,
-  including unsaved changes. It returns edits to the editor without writing the
-  file and returns no edits when the buffer is already formatted.
-- The existing `format` workspace command runs `go fmt` on a path on disk.
-- Start the server over standard input and output, or listen for one client on a
-  local TCP port.
-
-## Requirements
-
-- Python 3.13 or later
-- Go toolchain (`gofmt` for editor formatting, and `go` for the workspace command)
-- PDM for installing and developing from this checkout
+Editors with LSP clients sometimes only need standard `gofmt` formatting without running a full-featured Go analysis server. `gofmtls` is a minimal Language Server Protocol server that implements `textDocument/formatting` by delegating directly to `gofmt`.
 
 ## Installation
 
-```sh
+Requires Python 3.13 or newer, PDM, and `gofmt` on your `PATH`. Clone the repository and install dependencies:
+
+```bash
+git clone https://github.com/conao3/python-gofmtls.git
+cd python-gofmtls
 pdm install
 ```
 
 ## Usage
 
-Configure the editor to launch `gofmtls` (or point it at the executable in the
-PDM environment if it isn't on the editor's PATH). To start the server over
-standard input and output yourself:
+### Stdio Mode (Default)
 
-```sh
+Start the language server over standard input and output:
+
+```bash
 pdm run gofmtls
 ```
 
-Alternatively, start the same server over TCP and connect the editor to
-`localhost:15329`:
+### TCP Mode
 
-```sh
+Listen on a TCP port (default port example `15329`):
+
+```bash
 pdm run gofmtls -p 15329
+# or
+pdm run gofmtls --port 15329
 ```
 
-The server expects full document updates and formats only open documents. It
-uses Go's own formatting rules rather than editor-specific indentation settings.
-Standard input and output are reserved for LSP messages; logs go to standard
-error.
+### Emacs Eglot Example
 
-### Emacs with Eglot
-
-When `gofmtls` is on Emacs's PATH, add this entry:
+Register `gofmtls` in `eglot-server-programs` for Go buffers:
 
 ```elisp
 (with-eval-after-load 'eglot
   (add-to-list 'eglot-server-programs
-               '((go-mode go-ts-mode) . ("gofmtls"))))
+               '((go-mode go-ts-mode) . ("pdm" "run" "gofmtls"))))
 ```
 
-For a server you've started with `-p 15329`, use `("localhost" 15329)` in
-place of `("gofmtls")`. Open a Go file, run `M-x eglot`, then run
-`M-x eglot-format-buffer`.
+To connect over TCP when running `pdm run gofmtls -p 15329`:
 
-### Legacy workspace command
-
-Clients can still issue `workspace/executeCommand` with
-`{"command": "format", "arguments": ["/path/to/example.go"]}`. The server runs
-`go fmt` on that path, which formats the saved file in place. Use the normal
-document formatting command instead for unsaved changes.
-
-## Development
-
-```sh
-make check
+```elisp
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs
+               '((go-mode go-ts-mode) . ("localhost" 15329))))
 ```
 
-This runs Ruff linting, the Ruff format check, and the standard-library
-`unittest` suite. The entry-point test uses locally installed `go` and `gofmt`
-with temporary Go files and no network access.
+## Capabilities
+
+- Implements `textDocument/formatting` using the system `gofmt` binary.
+- Supports both stdio and TCP (`-p` / `--port`) transports.
 
 ## License
 
-Apache-2.0
+Licensed under the [Apache-2.0 License](LICENSE). Copyright (c) conao3.
